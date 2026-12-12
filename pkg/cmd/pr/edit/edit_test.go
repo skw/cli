@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/api"
@@ -357,6 +358,22 @@ func TestNewCmdEdit(t *testing.T) {
 			wantSampleRate: ghtelemetry.SAMPLE_ALL,
 		},
 		{
+			name:  "add-issue flag",
+			input: "23 --add-issue 9,https://github.com/OTHER/REPO/issues/1",
+			output: EditOptions{
+				SelectorArg: "23",
+				AddIssues:   []string{"9", "https://github.com/OTHER/REPO/issues/1"},
+			},
+		},
+		{
+			name:  "remove-issue flag",
+			input: "23 --remove-issue 9",
+			output: EditOptions{
+				SelectorArg:  "23",
+				RemoveIssues: []string{"9"},
+			},
+		},
+		{
 			name:     "body flag conflict skips attachment telemetry",
 			input:    fmt.Sprintf("23 --body test --body-file '%s' --attach '%s'", tmpFile, tmpImage),
 			wantsErr: true,
@@ -409,6 +426,8 @@ func TestNewCmdEdit(t *testing.T) {
 			assert.Equal(t, tt.output.Interactive, gotOpts.Interactive)
 			assert.Equal(t, tt.output.Editable, gotOpts.Editable)
 			assert.Equal(t, tt.output.BodyDir, gotOpts.BodyDir)
+			assert.Equal(t, tt.output.AddIssues, gotOpts.AddIssues)
+			assert.Equal(t, tt.output.RemoveIssues, gotOpts.RemoveIssues)
 
 			var assetPaths []string
 			for _, a := range gotOpts.Assets {
@@ -1647,6 +1666,203 @@ func Test_editRun(t *testing.T) {
 			wantNoLookupFields: []string{"repository"},
 			stdout:             "https://github.com/OWNER/REPO/pull/123\n",
 		},
+		{
+			name: "links and unlinks issues by number and URL",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				AddIssues:    []string{"9", "https://github.com/OTHER/REPO/issues/1"},
+				RemoveIssues: []string{"#10"},
+				Fetcher:      testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestUpdate\b`))
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockIssueNodeID(t, reg, "OTHER/REPO", 1, "OTHER-ISSUE-1")
+				mockIssueNodeID(t, reg, "OWNER/REPO", 10, "ISSUE-10")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"data":{}}`)
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "OTHER-ISSUE-1", `{"data":{}}`)
+				mockCloseIssueReferences(t, reg, "RemoveCloseIssueReferences", "ISSUE-10", `{"data":{}}`)
+			},
+			stdout: "https://github.com/OWNER/REPO/pull/123\n",
+		},
+		{
+			name: "an issue named twice is linked once",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				AddIssues: []string{"9", "https://github.com/OWNER/REPO/issues/9"},
+				Fetcher:   testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"data":{}}`)
+			},
+			stdout: "https://github.com/OWNER/REPO/pull/123\n",
+		},
+		{
+			name: "linking an issue also applies the other edits",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				Title:     shared.EditableString{Value: "new title", Edited: true},
+				AddIssues: []string{"9"},
+				Fetcher:   testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockPullRequestUpdateWithoutBody(t, reg, "new title")
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"data":{}}`)
+			},
+			stdout: "https://github.com/OWNER/REPO/pull/123\n",
+		},
+		{
+			name: "a failed link is reported and the other issues are still linked",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				AddIssues: []string{"9", "10"},
+				Fetcher:   testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockIssueNodeID(t, reg, "OWNER/REPO", 10, "ISSUE-10")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"errors":[{"message":"no access"}]}`)
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-10", `{"data":{}}`)
+			},
+			wantErr: "failed to link issue OWNER/REPO#9: GraphQL: no access",
+		},
+		{
+			name: "an unsupported host fails before any upload or write",
+			input: &EditOptions{
+				Detector:    &fd.DisabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:         "PR-ID",
+					URL:        "https://github.com/OWNER/REPO/pull/123",
+					Body:       "the original body",
+					Repository: &api.PRRepository{DatabaseID: 1234, ViewerPermission: "WRITE"},
+				}, ghrepo.New("OWNER", "REPO")),
+				Title:     shared.EditableString{Value: "new title", Edited: true},
+				AddIssues: []string{"9"},
+				Fetcher:   testFetcher{},
+			},
+			attach: []string{"shot.png"},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, httpmock.REST("POST", "user-attachments/assets"))
+				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestUpdate\b`))
+				reg.Exclude(t, httpmock.GraphQL(`query IssueNodeID\b`))
+			},
+			wantErr: "`--add-issue` and `--remove-issue` require GitHub Enterprise Server 3.23 or later",
+		},
+		{
+			name: "an issue both added and removed fails before any write",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				Title:        shared.EditableString{Value: "new title", Edited: true},
+				AddIssues:    []string{"9"},
+				RemoveIssues: []string{"https://github.com/OWNER/REPO/issues/9"},
+				Fetcher:      testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestUpdate\b`))
+				reg.Exclude(t, httpmock.GraphQL(`mutation (Add|Remove)CloseIssueReferences\b`))
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+			},
+			wantErr: "cannot both add and remove issue OWNER/REPO#9",
+		},
+		{
+			name: "a pull request reference fails before any write",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:  "PR-ID",
+					URL: "https://github.com/OWNER/REPO/pull/123",
+				}, ghrepo.New("OWNER", "REPO")),
+				Title:     shared.EditableString{Value: "new title", Edited: true},
+				AddIssues: []string{"https://github.com/OWNER/REPO/pull/7"},
+				Fetcher:   testFetcher{},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestUpdate\b`))
+				reg.Exclude(t, httpmock.GraphQL(`mutation AddCloseIssueReferences\b`))
+				reg.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.StringResponse(`{"data":{"repository":{"issue":null}},"errors":[{"type":"NOT_FOUND","path":["repository","issue"],"message":"Could not resolve to an Issue with the number of 7."}]}`),
+				)
+			},
+			wantErr: `resolving --add-issue reference "https://github.com/OWNER/REPO/pull/7": GraphQL: Could not resolve to an Issue with the number of 7. (repository.issue)`,
+		},
+		{
+			name: "a failed upload and a successful link print the URL and report the upload",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:         "PR-ID",
+					URL:        "https://github.com/OWNER/REPO/pull/123",
+					Body:       "the original body",
+					Repository: &api.PRRepository{DatabaseID: 1234, ViewerPermission: "WRITE"},
+				}, ghrepo.New("OWNER", "REPO")),
+				AddIssues: []string{"9"},
+				Fetcher:   testFetcher{},
+			},
+			attach:  []string{"a.png"},
+			uploads: []attachments.UploadStub{{Name: "a.png", Status: 404, Body: `{"message":"Not Found"}`}},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestUpdate\b`))
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"data":{}}`)
+			},
+			stdout:  "https://github.com/OWNER/REPO/pull/123\n",
+			wantErr: "could not upload ./a.png: attaching files requires write access to the repository",
+		},
+		{
+			name: "a failed upload and a failed link are both reported",
+			input: &EditOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				SelectorArg: "123",
+				Finder: shared.NewMockFinder("123", &api.PullRequest{
+					ID:         "PR-ID",
+					URL:        "https://github.com/OWNER/REPO/pull/123",
+					Body:       "the original body",
+					Repository: &api.PRRepository{DatabaseID: 1234, ViewerPermission: "WRITE"},
+				}, ghrepo.New("OWNER", "REPO")),
+				AddIssues: []string{"9"},
+				Fetcher:   testFetcher{},
+			},
+			attach:  []string{"a.png"},
+			uploads: []attachments.UploadStub{{Name: "a.png", Status: 404, Body: `{"message":"Not Found"}`}},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueNodeID(t, reg, "OWNER/REPO", 9, "ISSUE-9")
+				mockCloseIssueReferences(t, reg, "AddCloseIssueReferences", "ISSUE-9", `{"errors":[{"message":"no access"}]}`)
+			},
+			wantErr: "could not upload ./a.png: attaching files requires write access to the repository\nfailed to link issue OWNER/REPO#9: GraphQL: no access",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1851,6 +2067,29 @@ func mockRepoMetadata(reg *httpmock.Registry, opt mockRepoMetadataOptions) {
 	  { "data": { "viewer": { "login": "monalisa" } } }
 	`))
 	}
+}
+
+func mockIssueNodeID(t *testing.T, reg *httpmock.Registry, repo string, number int, id string) {
+	owner, name, _ := strings.Cut(repo, "/")
+	reg.Register(
+		httpmock.GraphQL(`query IssueNodeID\b`),
+		httpmock.GraphQLQuery(fmt.Sprintf(`{"data":{"repository":{"issue":{"id":%q}}}}`, id), func(_ string, vars map[string]any) {
+			assert.Equal(t, owner, vars["owner"])
+			assert.Equal(t, name, vars["name"])
+			assert.Equal(t, float64(number), vars["number"])
+		}),
+	)
+}
+
+func mockCloseIssueReferences(t *testing.T, reg *httpmock.Registry, mutation string, issueID string, response string) {
+	reg.Register(
+		httpmock.GraphQLMutationMatcher(fmt.Sprintf(`mutation %s\b`, mutation), func(inputs map[string]any) bool {
+			return inputs["issueId"] == issueID
+		}),
+		httpmock.GraphQLMutation(response, func(inputs map[string]any) {
+			assert.Equal(t, []any{"PR-ID"}, inputs["pullRequestIds"])
+		}),
+	)
 }
 
 func mockPullRequestUpdate(reg *httpmock.Registry) {

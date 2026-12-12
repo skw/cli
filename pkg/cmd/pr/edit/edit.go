@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
@@ -17,6 +18,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
+	issueShared "github.com/cli/cli/v2/pkg/cmd/issue/shared"
 	shared "github.com/cli/cli/v2/pkg/cmd/pr/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -45,7 +47,14 @@ type EditOptions struct {
 	AttachEvent *attachments.TelemetryEvent
 	Assets      []attachments.UserAsset
 
+	AddIssues    []string
+	RemoveIssues []string
+
 	shared.Editable
+}
+
+func (opts *EditOptions) editsIssueLinks() bool {
+	return len(opts.AddIssues) > 0 || len(opts.RemoveIssues) > 0
 }
 
 func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, runF func(*EditOptions) error) *cobra.Command {
@@ -97,6 +106,11 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 			The %[1]s--add-reviewer%[1]s and %[1]s--remove-reviewer%[1]s flags support
 			the following special value:
 			- %[1]s@copilot%[1]s: request or remove review from Copilot (not supported on GitHub Enterprise Server)
+
+			The %[1]s--add-issue%[1]s and %[1]s--remove-issue%[1]s flags add or remove manual links
+			between the pull request and issues, shown in the Development section of each issue.
+			%[1]s--remove-issue%[1]s does not remove links that come from closing keywords in the
+			pull request body. These flags require GitHub Enterprise Server 3.23 or later.
 		`, "`"),
 		Example: heredoc.Doc(`
 			# Edit the title and body of a pull request
@@ -133,6 +147,10 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 			$ gh pr edit 23 --add-project "Roadmap" --remove-project v1,v2
 			$ gh pr edit 23 --milestone "Version 1"
 			$ gh pr edit 23 --remove-milestone
+
+			# Link and unlink issues
+			$ gh pr edit 23 --add-issue 100,https://github.com/owner/repo/issues/200
+			$ gh pr edit 23 --remove-issue 100
 		`),
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -227,7 +245,7 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 				return err
 			}
 
-			if !opts.Editable.Dirty() && len(opts.Assets) == 0 {
+			if !opts.Editable.Dirty() && len(opts.Assets) == 0 && !opts.editsIssueLinks() {
 				opts.Interactive = true
 			}
 
@@ -257,6 +275,8 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 	cmd.Flags().StringSliceVar(&opts.Editable.Projects.Remove, "remove-project", nil, "Remove the pull request from projects by `title`")
 	cmd.Flags().StringVarP(&opts.Editable.Milestone.Value, "milestone", "m", "", "Edit the milestone the pull request belongs to by `name`")
 	cmd.Flags().BoolVar(&removeMilestone, "remove-milestone", false, "Remove the milestone association from the pull request")
+	cmd.Flags().StringSliceVar(&opts.AddIssues, "add-issue", nil, "Link issues to the pull request by `number` or URL")
+	cmd.Flags().StringSliceVar(&opts.RemoveIssues, "remove-issue", nil, "Unlink issues from the pull request by `number` or URL")
 	opts.AttachFlag = attachments.AddFlag(cmd)
 
 	_ = cmdutil.RegisterBranchCompletionFlags(f.GitClient, cmd, "base")
@@ -312,6 +332,11 @@ func editRun(opts *EditOptions) error {
 		return err
 	}
 
+	// TODO CloseIssueReferencesCleanup
+	if opts.editsIssueLinks() && !issueFeatures.CloseIssueReferencesSupported {
+		return errors.New("`--add-issue` and `--remove-issue` require GitHub Enterprise Server 3.23 or later")
+	}
+
 	// TODO ApiActorsSupported
 	if issueFeatures.ApiActorsSupported {
 		findOptions.Fields = append(findOptions.Fields, "assignedActors")
@@ -322,6 +347,14 @@ func editRun(opts *EditOptions) error {
 	pr, repo, err := opts.Finder.Find(findOptions)
 	if err != nil {
 		return err
+	}
+
+	var issueLinks []issueLink
+	if opts.editsIssueLinks() {
+		issueLinks, err = resolveIssueLinks(api.NewClientFromHTTP(httpClient), repo, opts.AddIssues, opts.RemoveIssues)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Built before the prompts, so a run that cannot upload stops early.
@@ -430,13 +463,16 @@ func editRun(opts *EditOptions) error {
 
 		// The URL below is this command's success signal, so a run that writes
 		// nothing at all must not print it.
-		if !editable.Dirty() {
+		if !editable.Dirty() && len(issueLinks) == 0 {
 			return errors.Join(uploadErr, errors.New("the pull request was not changed"))
 		}
 	}
 
 	opts.IO.StartProgressIndicator()
 	err = updatePullRequest(httpClient, repo, pr.ID, pr.Number, editable)
+	if err == nil {
+		err = updateIssueLinks(apiClient, repo.RepoHost(), pr.ID, issueLinks)
+	}
 	opts.IO.StopProgressIndicator()
 	if err != nil {
 		// A failed write does not undo an upload, so both are reported.
@@ -504,6 +540,79 @@ func updatePullRequest(httpClient *http.Client, repo ghrepo.Interface, id string
 		})
 	}
 	return wg.Wait()
+}
+
+type issueLink struct {
+	name   string
+	id     string
+	remove bool
+}
+
+// resolveIssueLinks resolves issue references to node IDs. It fails before any
+// write when a reference does not resolve to an issue, or when the same issue
+// is both added and removed.
+func resolveIssueLinks(client *api.Client, repo ghrepo.Interface, add, remove []string) ([]issueLink, error) {
+	var links []issueLink
+	seen := map[string]int{}
+
+	resolve := func(flag string, refs []string, remove bool) error {
+		for _, ref := range refs {
+			id, err := issueShared.ResolveIssueRef(client, repo, ref)
+			if err != nil {
+				return fmt.Errorf("resolving %s reference %q: %w", flag, ref, err)
+			}
+			if i, ok := seen[id]; ok {
+				if links[i].remove != remove {
+					return fmt.Errorf("cannot both add and remove issue %s", links[i].name)
+				}
+				continue
+			}
+			seen[id] = len(links)
+			links = append(links, issueLink{name: issueLinkName(repo, ref), id: id, remove: remove})
+		}
+		return nil
+	}
+
+	if err := resolve("--add-issue", add, false); err != nil {
+		return nil, err
+	}
+	if err := resolve("--remove-issue", remove, true); err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
+func issueLinkName(repo ghrepo.Interface, ref string) string {
+	number, issueRepo, err := issueShared.ParseIssueFromArg(ref)
+	if err != nil {
+		return ref
+	}
+	if r, ok := issueRepo.Value(); ok {
+		repo = r
+	}
+	return fmt.Sprintf("%s#%d", ghrepo.FullName(repo), number)
+}
+
+// updateIssueLinks sends one mutation per issue, since the mutations take a
+// single issue, and joins every failure so one does not stop the rest.
+func updateIssueLinks(client *api.Client, hostname string, prID string, links []issueLink) error {
+	errs := make([]error, len(links))
+	var wg sync.WaitGroup
+	for i, link := range links {
+		wg.Go(func() {
+			if link.remove {
+				if err := api.RemoveCloseIssueReferences(client, hostname, link.id, []string{prID}); err != nil {
+					errs[i] = fmt.Errorf("failed to unlink issue %s: %w", link.name, err)
+				}
+				return
+			}
+			if err := api.AddCloseIssueReferences(client, hostname, link.id, []string{prID}); err != nil {
+				errs[i] = fmt.Errorf("failed to link issue %s: %w", link.name, err)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func updatePullRequestReviews(httpClient *http.Client, repo ghrepo.Interface, prID string, number int, editable shared.Editable) error {
