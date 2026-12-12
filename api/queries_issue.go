@@ -55,6 +55,7 @@ type Issue struct {
 	SubIssuesSummary SubIssuesSummary
 	BlockedBy        LinkedIssueConnection
 	Blocking         LinkedIssueConnection
+	RelatesTo        LinkedIssueConnection
 
 	ClosedByPullRequestsReferences ClosedByPullRequestsReferences
 
@@ -95,7 +96,7 @@ type SubIssuesSummary struct {
 	PercentCompleted float64 `json:"percentCompleted"`
 }
 
-// LinkedIssueConnection is a connection of related issues (blocked-by or blocking).
+// LinkedIssueConnection is a connection of related issues (blocked-by, blocking, or relates-to).
 type LinkedIssueConnection struct {
 	Nodes      []LinkedIssue `json:"nodes"`
 	TotalCount int           `json:"totalCount"`
@@ -636,6 +637,56 @@ func RemoveBlockedBy(client *Client, hostname string, issueID string, blockingIs
 	return client.Mutate(hostname, "RemoveBlockedBy", &mutation, variables)
 }
 
+// AddRelatesTo links two issues as related. The link is symmetric.
+func AddRelatesTo(client *Client, hostname string, issueID string, relatedIssueID string) error {
+	type AddRelatesToInput struct {
+		IssueID        githubv4.ID `json:"issueId"`
+		RelatedIssueID githubv4.ID `json:"relatedIssueId"`
+	}
+
+	var mutation struct {
+		AddRelatesTo struct {
+			Issue struct {
+				ID string
+			}
+		} `graphql:"addRelatesTo(input: $input)"`
+	}
+
+	variables := map[string]any{
+		"input": AddRelatesToInput{
+			IssueID:        githubv4.ID(issueID),
+			RelatedIssueID: githubv4.ID(relatedIssueID),
+		},
+	}
+
+	return client.Mutate(hostname, "AddRelatesTo", &mutation, variables)
+}
+
+// RemoveRelatesTo removes a "relates to" link between two issues.
+func RemoveRelatesTo(client *Client, hostname string, issueID string, relatedIssueID string) error {
+	type RemoveRelatesToInput struct {
+		IssueID        githubv4.ID `json:"issueId"`
+		RelatedIssueID githubv4.ID `json:"relatedIssueId"`
+	}
+
+	var mutation struct {
+		RemoveRelatesTo struct {
+			Issue struct {
+				ID string
+			}
+		} `graphql:"removeRelatesTo(input: $input)"`
+	}
+
+	variables := map[string]any{
+		"input": RemoveRelatesToInput{
+			IssueID:        githubv4.ID(issueID),
+			RelatedIssueID: githubv4.ID(relatedIssueID),
+		},
+	}
+
+	return client.Mutate(hostname, "RemoveRelatesTo", &mutation, variables)
+}
+
 // DeferredUpdateIssueOptions updates an issue with mutations unsupported by the
 // standard issue update mutations. All ID fields are node IDs.
 type DeferredUpdateIssueOptions struct {
@@ -660,6 +711,9 @@ type DeferredUpdateIssueOptions struct {
 	// mutations with the arguments swapped.
 	AddBlockingIDs    []string
 	RemoveBlockingIDs []string
+
+	AddRelatesToIDs    []string
+	RemoveRelatesToIDs []string
 }
 
 // DeferredUpdateIssue runs issue mutations described by opts in
@@ -716,6 +770,17 @@ func DeferredUpdateIssue(client *Client, opts DeferredUpdateIssueOptions) error 
 	for _, id := range opts.RemoveBlockingIDs {
 		mutations = append(mutations, func() error {
 			return RemoveBlockedBy(client, opts.Hostname, id, opts.IssueID)
+		})
+	}
+
+	for _, id := range opts.AddRelatesToIDs {
+		mutations = append(mutations, func() error {
+			return AddRelatesTo(client, opts.Hostname, opts.IssueID, id)
+		})
+	}
+	for _, id := range opts.RemoveRelatesToIDs {
+		mutations = append(mutations, func() error {
+			return RemoveRelatesTo(client, opts.Hostname, opts.IssueID, id)
 		})
 	}
 

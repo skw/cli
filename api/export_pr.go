@@ -111,6 +111,21 @@ func (issue *Issue) ExportData(fields []string) map[string]any {
 				"nodes":      items,
 				"totalCount": issue.Blocking.TotalCount,
 			}
+		case "relatesTo":
+			items := make([]map[string]any, 0, len(issue.RelatesTo.Nodes))
+			for _, n := range issue.RelatesTo.Nodes {
+				items = append(items, map[string]any{
+					"id":     n.ID,
+					"number": n.Number,
+					"title":  n.Title,
+					"url":    n.URL,
+					"state":  n.State,
+				})
+			}
+			data[f] = map[string]any{
+				"nodes":      items,
+				"totalCount": issue.RelatesTo.TotalCount,
+			}
 		default:
 			sf := fieldByName(v, f)
 			data[f] = sf.Interface()

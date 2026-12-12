@@ -16,6 +16,9 @@ import (
 func TestIssueFeatures(t *testing.T) {
 	issueFieldsWithRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"},{"name":"blockedBy"}]}}}`
 	issueFieldsWithoutRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"}]}}}`
+	issueFieldsWithBlockedByFirst := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"blockedBy"},{"name":"relatesTo"}]}}}`
+	issueFieldsWithRelatesToFirst := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"relatesTo"},{"name":"blockedBy"}]}}}`
+	issueFieldsWithOnlyRelatesTo := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"relatesTo"}]}}}`
 
 	tests := []struct {
 		name          string
@@ -30,6 +33,7 @@ func TestIssueFeatures(t *testing.T) {
 			wantFeatures: IssueFeatures{
 				ApiActorsSupported:          true,
 				IssueRelationshipsSupported: true,
+				RelatesToSupported:          true,
 			},
 			wantErr: false,
 		},
@@ -39,6 +43,7 @@ func TestIssueFeatures(t *testing.T) {
 			wantFeatures: IssueFeatures{
 				ApiActorsSupported:          true,
 				IssueRelationshipsSupported: true,
+				RelatesToSupported:          true,
 			},
 			wantErr: false,
 		},
@@ -63,6 +68,45 @@ func TestIssueFeatures(t *testing.T) {
 			wantFeatures: IssueFeatures{
 				ApiActorsSupported:          false,
 				IssueRelationshipsSupported: false,
+			},
+			wantErr: false,
+		},
+		{
+			name:     "GHE with blockedBy listed before relatesTo",
+			hostname: "git.my.org",
+			queryResponse: map[string]string{
+				`query Issue_fields`: issueFieldsWithBlockedByFirst,
+			},
+			wantFeatures: IssueFeatures{
+				ApiActorsSupported:          false,
+				IssueRelationshipsSupported: true,
+				RelatesToSupported:          true,
+			},
+			wantErr: false,
+		},
+		{
+			name:     "GHE with relatesTo listed before blockedBy",
+			hostname: "git.my.org",
+			queryResponse: map[string]string{
+				`query Issue_fields`: issueFieldsWithRelatesToFirst,
+			},
+			wantFeatures: IssueFeatures{
+				ApiActorsSupported:          false,
+				IssueRelationshipsSupported: true,
+				RelatesToSupported:          true,
+			},
+			wantErr: false,
+		},
+		{
+			name:     "GHE with relatesTo but without blockedBy",
+			hostname: "git.my.org",
+			queryResponse: map[string]string{
+				`query Issue_fields`: issueFieldsWithOnlyRelatesTo,
+			},
+			wantFeatures: IssueFeatures{
+				ApiActorsSupported:          false,
+				IssueRelationshipsSupported: false,
+				RelatesToSupported:          true,
 			},
 			wantErr: false,
 		},

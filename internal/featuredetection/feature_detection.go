@@ -61,11 +61,18 @@ type IssueFeatures struct {
 	// GHES 3.19+. Issue types and sub-issues are GA on all supported GHES
 	// versions (3.17+) and do not need feature detection.
 	IssueRelationshipsSupported bool
+
+	// TODO RelatesToCleanup - remove when every supported GHES version has Issue.relatesTo
+	// RelatesToSupported indicates the host supports "relates to" links
+	// between issues (addRelatesTo, removeRelatesTo, Issue.relatesTo).
+	// Available on github.com; GHES 3.23 and earlier do not have it.
+	RelatesToSupported bool
 }
 
 var allIssueFeatures = IssueFeatures{
 	ApiActorsSupported:          true,
 	IssueRelationshipsSupported: true,
+	RelatesToSupported:          true,
 }
 
 type PullRequestFeatures struct {
@@ -234,7 +241,7 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 		ApiActorsSupported: false, // TODO ApiActorsSupported - actor-based mutations unavailable on GHES
 	}
 
-	// Detect issue relationship support (GHES 3.19+) via schema introspection.
+	// Detect issue relationship (GHES 3.19+) and relates-to support via schema introspection.
 	// Issue types and sub-issues are GA on all supported GHES versions (3.17+)
 	// and do not need detection.
 	var featureDetection struct {
@@ -252,9 +259,11 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 	}
 
 	for _, field := range featureDetection.Issue.Fields {
-		if field.Name == "blockedBy" {
+		switch field.Name {
+		case "blockedBy":
 			features.IssueRelationshipsSupported = true
-			break
+		case "relatesTo":
+			features.RelatesToSupported = true
 		}
 	}
 

@@ -400,6 +400,41 @@ func TestIssue_ExportData(t *testing.T) {
 				}
 			`),
 		},
+		{
+			name:   "relates to",
+			fields: []string{"relatesTo"},
+			inputJSON: heredoc.Doc(`
+				{ "relatesTo": {
+					"nodes": [
+						{
+							"id": "I_400",
+							"number": 400,
+							"title": "Docs refresh",
+							"url": "https://github.com/OTHER/REPO/issues/400",
+							"state": "CLOSED",
+							"repository": {"nameWithOwner": "OTHER/REPO"}
+						}
+					],
+					"totalCount": 1
+				} }
+			`),
+			outputJSON: heredoc.Doc(`
+				{
+					"relatesTo": {
+						"nodes": [
+							{
+								"id": "I_400",
+								"number": 400,
+								"title": "Docs refresh",
+								"url": "https://github.com/OTHER/REPO/issues/400",
+								"state": "CLOSED"
+							}
+						],
+						"totalCount": 1
+					}
+				}
+			`),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

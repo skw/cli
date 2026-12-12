@@ -346,6 +346,7 @@ var issueOnlyFields = []string{
 	"subIssuesSummary",
 	"blockedBy",
 	"blocking",
+	"relatesTo",
 }
 
 var IssueFields = append(sharedIssuePRFields, issueOnlyFields...)
@@ -457,6 +458,8 @@ func IssueGraphQL(fields []string) string {
 			q = append(q, `blockedBy(first:50){nodes{id,number,title,url,state,repository{nameWithOwner}},totalCount}`)
 		case "blocking":
 			q = append(q, `blocking(first:50){nodes{id,number,title,url,state,repository{nameWithOwner}},totalCount}`)
+		case "relatesTo":
+			q = append(q, `relatesTo(first:50){nodes{id,number,title,url,state,repository{nameWithOwner}},totalCount}`)
 		default:
 			q = append(q, field)
 		}
