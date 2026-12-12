@@ -1114,6 +1114,65 @@ func Test_createRun(t *testing.T) {
 			wantsStderr: "\nCreating issue in OWNER/REPO\n\n",
 		},
 		{
+			name: "related-to leaves the browser preview off the menu",
+			opts: CreateOptions{
+				Detector:    &fd.EnabledDetectorMock{},
+				Interactive: true,
+				Title:       "related issue",
+				Body:        "related body",
+				RelatedTo:   []string{"400"},
+			},
+			promptStubs: func(t *testing.T, pm *prompter.PrompterMock) {
+				firstConfirmSubmission := true
+				pm.MultiSelectFunc = func(message string, defaults []string, options []string) ([]int, error) {
+					switch message {
+					case "What would you like to add?":
+						return nil, nil
+					default:
+						return nil, fmt.Errorf("unexpected multi-select prompt: %s", message)
+					}
+				}
+				pm.SelectFunc = func(message, defaultValue string, options []string) (int, error) {
+					switch message {
+					case "What's next?":
+						assert.NotContains(t, options, "Continue in browser")
+						if firstConfirmSubmission {
+							firstConfirmSubmission = false
+							return prompter.IndexFor(options, "Add metadata")
+						}
+						return prompter.IndexFor(options, "Submit")
+					default:
+						return 0, fmt.Errorf("unexpected select prompt: %s", message)
+					}
+				}
+			},
+			httpStubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.GraphQL(`query IssueRepositoryInfo\b`),
+					httpmock.StringResponse(`
+						{ "data": { "repository": {
+							"id": "REPOID",
+							"hasIssuesEnabled": true,
+							"viewerPermission": "WRITE"
+						} } }`))
+				r.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.StringResponse(`{ "data": { "repository": { "issue": { "id": "RELATED_ID_400" } } } }`))
+				r.Register(
+					httpmock.GraphQL(`mutation IssueCreate\b`),
+					httpmock.StringResponse(`
+						{ "data": { "createIssue": { "issue": {
+							"id": "ISSUE_ID_123",
+							"URL": "https://github.com/OWNER/REPO/issues/123"
+						} } } }`))
+				r.Register(
+					httpmock.GraphQL(`mutation AddRelatesTo\b`),
+					httpmock.StringResponse(`{ "data": { "addRelatesTo": { "issue": { "id": "ISSUE_ID_123" } } } }`))
+			},
+			wantsStdout: "https://github.com/OWNER/REPO/issues/123\n",
+			wantsStderr: "\nCreating issue in OWNER/REPO\n\n",
+		},
+		{
 			name: "related-to on a host without support sends no request",
 			opts: CreateOptions{
 				Detector:  &fd.DisabledDetectorMock{},
