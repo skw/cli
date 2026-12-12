@@ -1,0 +1,39 @@
+# requires-user-capability: false
+
+# Create a repository with a file so it has a default branch
+fixture-repo shared REPO
+env ISSUE_PREFIX=${SCRIPT_NAME}-${RANDOM_STRING}
+
+# Target the fixture repository
+env GH_REPO=$ORG/$REPO
+
+# Create the helper issue that the main issue relates to
+exec gh issue create --title $ISSUE_PREFIX-related --body ''
+stdout2env RELATED_URL
+
+# Create the main issue with the link set on create
+exec gh issue create --title $ISSUE_PREFIX-main --body '' --related-to $RELATED_URL
+stdout2env MAIN_URL
+
+# Confirm the link landed on both issues
+exec gh issue view $MAIN_URL --json relatesTo --jq '.relatesTo.nodes[].url'
+stdout $RELATED_URL
+
+exec gh issue view $RELATED_URL --json relatesTo --jq '.relatesTo.nodes[].url'
+stdout $MAIN_URL
+
+# Add a second related issue via edit
+exec gh issue create --title $ISSUE_PREFIX-related-2 --body ''
+stdout2env RELATED_2_URL
+
+exec gh issue edit $MAIN_URL --add-related-to $RELATED_2_URL
+
+exec gh issue view $MAIN_URL --json relatesTo --jq '.relatesTo.totalCount'
+stdout '^2$'
+
+# Remove the original related issue
+exec gh issue edit $MAIN_URL --remove-related-to $RELATED_URL
+
+exec gh issue view $MAIN_URL --json relatesTo --jq '.relatesTo.nodes[].title'
+stdout '^'$ISSUE_PREFIX'-related-2$'
+! stdout '^'$ISSUE_PREFIX'-related$'
