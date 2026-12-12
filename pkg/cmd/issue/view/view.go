@@ -1,6 +1,7 @@
 package view
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -113,9 +114,24 @@ func viewRun(opts *ViewOptions) error {
 		return err
 	}
 
+	var relatesToSupported bool
 	lookupFields := set.NewStringSet()
 	if opts.Exporter != nil {
 		lookupFields.AddValues(opts.Exporter.Fields())
+
+		// TODO RelatesToCleanup
+		if lookupFields.Contains("relatesTo") {
+			if opts.Detector == nil {
+				opts.Detector = fd.NewCachedDetector(httpClient, baseRepo.RepoHost(), time.Hour*24)
+			}
+			issueFeatures, err := opts.Detector.IssueFeatures()
+			if err != nil {
+				return err
+			}
+			if !issueFeatures.RelatesToSupported {
+				return errors.New("the `relatesTo` field is not supported on GitHub Enterprise Server")
+			}
+		}
 	} else if opts.WebMode {
 		lookupFields.Add("url")
 	} else {
@@ -141,6 +157,12 @@ func viewRun(opts *ViewOptions) error {
 		issueFeatures, issueErr := opts.Detector.IssueFeatures()
 		if issueErr == nil && issueFeatures.IssueRelationshipsSupported {
 			lookupFields.AddValues([]string{"blockedBy", "blocking"})
+		}
+
+		// TODO RelatesToCleanup
+		if issueErr == nil && issueFeatures.RelatesToSupported {
+			relatesToSupported = true
+			lookupFields.Add("relatesTo")
 		}
 	}
 
@@ -198,10 +220,13 @@ func viewRun(opts *ViewOptions) error {
 		return nil
 	}
 
-	return printRawIssuePreview(opts.IO.Out, issue)
+	return printRawIssuePreview(opts.IO.Out, issue, relatesToSupported)
 }
 
-func printRawIssuePreview(out io.Writer, issue *api.Issue) error {
+// printRawIssuePreview prints the related line only when relatesToSupported,
+// since empty relatesTo nodes do not tell an unsupported host from an issue
+// with no links.
+func printRawIssuePreview(out io.Writer, issue *api.Issue, relatesToSupported bool) error {
 	assignees := issueAssigneeList(*issue)
 	labels := issueLabelList(issue, nil)
 	projects := issueProjectList(*issue)
@@ -238,6 +263,10 @@ func printRawIssuePreview(out io.Writer, issue *api.Issue) error {
 	fmt.Fprintf(out, "sub-issues-completed:\t%s\n", subIssuesCompleted)
 	fmt.Fprintf(out, "blocked-by:\t%s\n", formatLinkedIssueRefs(issue.BlockedBy.Nodes))
 	fmt.Fprintf(out, "blocking:\t%s\n", formatLinkedIssueRefs(issue.Blocking.Nodes))
+	// TODO RelatesToCleanup
+	if relatesToSupported {
+		fmt.Fprintf(out, "related:\t%s\n", formatLinkedIssueRefs(issue.RelatesTo.Nodes))
+	}
 	fmt.Fprintf(out, "number:\t%d\n", issue.Number)
 	fmt.Fprintln(out, "--")
 	fmt.Fprintln(out, issue.Body)
@@ -294,6 +323,10 @@ func printHumanIssuePreview(opts *ViewOptions, baseRepo ghrepo.Interface, issue 
 	if blocking := formatLinkedIssueListWithTitle(issue.Blocking.Nodes); blocking != "" {
 		fmt.Fprint(out, cs.Bold("Blocking: "))
 		fmt.Fprintln(out, blocking)
+	}
+	if related := formatLinkedIssueListWithTitle(issue.RelatesTo.Nodes); related != "" {
+		fmt.Fprint(out, cs.Bold("Related: "))
+		fmt.Fprintln(out, related)
 	}
 	if projects := issueProjectList(*issue); projects != "" {
 		fmt.Fprint(out, cs.Bold("Projects: "))

@@ -54,6 +54,7 @@ func TestJSONFields(t *testing.T) {
 		"subIssuesSummary",
 		"blockedBy",
 		"blocking",
+		"relatesTo",
 	})
 }
 
@@ -692,6 +693,13 @@ func issueResponseAllIssues2Fields() string {
 		"blocking": {
 			"nodes": [{"number":300,"title":"Release v2.0","url":"https://github.com/OWNER/REPO/issues/300","state":"OPEN","repository":{"nameWithOwner":"OWNER/REPO"}}],
 			"totalCount": 1
+		},
+		"relatesTo": {
+			"nodes": [
+				{"number":400,"title":"Session timeout","url":"https://github.com/OWNER/REPO/issues/400","state":"OPEN","repository":{"nameWithOwner":"OWNER/REPO"}},
+				{"number":5,"title":"Docs refresh","url":"https://github.com/OTHER/REPO/issues/5","state":"CLOSED","repository":{"nameWithOwner":"OTHER/REPO"}}
+			],
+			"totalCount": 2
 		}
 	} } } }`
 }
@@ -778,6 +786,9 @@ func TestIssueView_tty_Issues2AllFields(t *testing.T) {
 	assert.Contains(t, out, "Blocking:")
 	assert.Contains(t, out, "OWNER/REPO#300 Release v2.0")
 
+	// Related metadata row
+	assert.Contains(t, out, "Related: OWNER/REPO#400 Session timeout, OTHER/REPO#5 Docs refresh\n")
+
 	// Sub-issues section
 	assert.Contains(t, out, "Sub-issues")
 	assert.Contains(t, out, "1/2 (50%)")
@@ -833,6 +844,7 @@ func TestIssueView_nontty_Issues2AllFields(t *testing.T) {
 	assert.Contains(t, out, "sub-issues-completed:\t1/2\n")
 	assert.Contains(t, out, "blocked-by:\tOWNER/REPO#200\n")
 	assert.Contains(t, out, "blocking:\tOWNER/REPO#300\n")
+	assert.Contains(t, out, "related:\tOWNER/REPO#400, OTHER/REPO#5\n")
 }
 
 func TestIssueView_tty_Issues2NoFields(t *testing.T) {
@@ -884,6 +896,7 @@ func TestIssueView_tty_Issues2NoFields(t *testing.T) {
 	assert.NotContains(t, out, "Parent:")
 	assert.NotContains(t, out, "Blocked by:")
 	assert.NotContains(t, out, "Blocking:")
+	assert.NotContains(t, out, "Related:")
 	assert.NotContains(t, out, "Sub-issues")
 }
 
@@ -929,6 +942,92 @@ func TestIssueView_nontty_Issues2NoFields(t *testing.T) {
 	assert.Contains(t, out, "sub-issues-completed:\t\n")
 	assert.Contains(t, out, "blocked-by:\t\n")
 	assert.Contains(t, out, "blocking:\t\n")
+	assert.Contains(t, out, "related:\t\n")
+}
+
+func TestIssueView_nontty_RelatesToUnsupported(t *testing.T) {
+	ios, _, stdout, stderr := iostreams.Test()
+
+	httpReg := &httpmock.Registry{}
+	defer httpReg.Verify(t)
+
+	httpReg.Exclude(t, httpmock.GraphQL(`relatesTo`))
+	httpReg.Register(
+		httpmock.GraphQL(`query IssueByNumber\b`),
+		httpmock.StringResponse(issueResponseNoIssues2Fields()),
+	)
+	mockEmptyV2ProjectItems(t, httpReg)
+
+	opts := ViewOptions{
+		IO: ios,
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: httpReg}, nil
+		},
+		BaseRepo: func() (ghrepo.Interface, error) {
+			return ghrepo.New("OWNER", "REPO"), nil
+		},
+		Detector:    &fd.DisabledDetectorMock{},
+		IssueNumber: 456,
+	}
+
+	err := viewRun(&opts)
+	require.NoError(t, err)
+
+	assert.Equal(t, "", stderr.String())
+	assert.NotContains(t, stdout.String(), "related:")
+}
+
+func TestIssueView_json_RelatesTo(t *testing.T) {
+	httpReg := &httpmock.Registry{}
+	defer httpReg.Verify(t)
+
+	httpReg.Register(
+		httpmock.GraphQL(`query IssueByNumber\b`),
+		httpmock.StringResponse(issueResponseAllIssues2Fields()),
+	)
+
+	output, err := runCommand(httpReg, false, `123 --json relatesTo`)
+	require.NoError(t, err)
+
+	assert.JSONEq(t, `{
+		"relatesTo": {
+			"nodes": [
+				{"id": "", "number": 400, "title": "Session timeout", "url": "https://github.com/OWNER/REPO/issues/400", "state": "OPEN"},
+				{"id": "", "number": 5, "title": "Docs refresh", "url": "https://github.com/OTHER/REPO/issues/5", "state": "CLOSED"}
+			],
+			"totalCount": 2
+		}
+	}`, output.String())
+}
+
+func TestIssueView_json_RelatesToUnsupported(t *testing.T) {
+	ios, _, stdout, _ := iostreams.Test()
+
+	httpReg := &httpmock.Registry{}
+	defer httpReg.Verify(t)
+	httpReg.Exclude(t, func(*http.Request) bool { return true })
+
+	f := &cmdutil.Factory{
+		IOStreams: ios,
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: httpReg}, nil
+		},
+		BaseRepo: func() (ghrepo.Interface, error) {
+			return ghrepo.NewWithHost("OWNER", "REPO", "example.com"), nil
+		},
+	}
+	cmd := NewCmdView(f, func(opts *ViewOptions) error {
+		opts.Detector = &fd.DisabledDetectorMock{}
+		return viewRun(opts)
+	})
+	cmd.SetArgs([]string{"123", "--json", "relatesTo"})
+	cmd.SetIn(&bytes.Buffer{})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+
+	_, err := cmd.ExecuteC()
+	require.EqualError(t, err, "the `relatesTo` field is not supported on GitHub Enterprise Server")
+	assert.Equal(t, "", stdout.String())
 }
 
 func TestIssueView_json_IssueType(t *testing.T) {
