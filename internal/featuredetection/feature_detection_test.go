@@ -14,8 +14,9 @@ import (
 )
 
 func TestIssueFeatures(t *testing.T) {
-	issueFieldsWithRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"},{"name":"blockedBy"}]}}}`
-	issueFieldsWithoutRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"}]}}}`
+	issueFieldsWithRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"},{"name":"blockedBy"}]},"AddCloseIssueReferencesInput":null}}`
+	issueFieldsWithoutRelationships := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"}]},"AddCloseIssueReferencesInput":null}}`
+	issueFieldsWithCloseIssueReferences := `{"data":{"Issue":{"fields":[{"name":"title"},{"name":"body"},{"name":"blockedBy"}]},"AddCloseIssueReferencesInput":{"name":"AddCloseIssueReferencesInput"}}}`
 
 	tests := []struct {
 		name          string
@@ -28,8 +29,9 @@ func TestIssueFeatures(t *testing.T) {
 			name:     "github.com",
 			hostname: "github.com",
 			wantFeatures: IssueFeatures{
-				ApiActorsSupported:          true,
-				IssueRelationshipsSupported: true,
+				ApiActorsSupported:            true,
+				IssueRelationshipsSupported:   true,
+				CloseIssueReferencesSupported: true,
 			},
 			wantErr: false,
 		},
@@ -37,8 +39,9 @@ func TestIssueFeatures(t *testing.T) {
 			name:     "ghec data residency (ghe.com)",
 			hostname: "stampname.ghe.com",
 			wantFeatures: IssueFeatures{
-				ApiActorsSupported:          true,
-				IssueRelationshipsSupported: true,
+				ApiActorsSupported:            true,
+				IssueRelationshipsSupported:   true,
+				CloseIssueReferencesSupported: true,
 			},
 			wantErr: false,
 		},
@@ -63,6 +66,19 @@ func TestIssueFeatures(t *testing.T) {
 			wantFeatures: IssueFeatures{
 				ApiActorsSupported:          false,
 				IssueRelationshipsSupported: false,
+			},
+			wantErr: false,
+		},
+		{
+			name:     "GHE with close issue reference support",
+			hostname: "git.my.org",
+			queryResponse: map[string]string{
+				`query Issue_fields`: issueFieldsWithCloseIssueReferences,
+			},
+			wantFeatures: IssueFeatures{
+				ApiActorsSupported:            false,
+				IssueRelationshipsSupported:   true,
+				CloseIssueReferencesSupported: true,
 			},
 			wantErr: false,
 		},

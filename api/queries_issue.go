@@ -636,6 +636,82 @@ func RemoveBlockedBy(client *Client, hostname string, issueID string, blockingIs
 	return client.Mutate(hostname, "RemoveBlockedBy", &mutation, variables)
 }
 
+// maxCloseIssueReferences is the schema limit on pullRequestIds for the
+// addCloseIssueReferences and removeCloseIssueReferences mutations.
+const maxCloseIssueReferences = 10
+
+// AddCloseIssueReferences manually links pull requests to an issue, so the
+// pull requests show in the Development section of the issue. It accepts at
+// most 10 pull request IDs per call and returns an error without a request
+// when given more.
+func AddCloseIssueReferences(client *Client, hostname string, issueID string, pullRequestIDs []string) error {
+	if len(pullRequestIDs) > maxCloseIssueReferences {
+		return fmt.Errorf("cannot link more than %d pull requests to an issue at once", maxCloseIssueReferences)
+	}
+
+	type AddCloseIssueReferencesInput struct {
+		IssueID        githubv4.ID   `json:"issueId"`
+		PullRequestIDs []githubv4.ID `json:"pullRequestIds"`
+	}
+
+	var mutation struct {
+		AddCloseIssueReferences struct {
+			Issue struct {
+				ID string
+			}
+		} `graphql:"addCloseIssueReferences(input: $input)"`
+	}
+
+	variables := map[string]any{
+		"input": AddCloseIssueReferencesInput{
+			IssueID:        githubv4.ID(issueID),
+			PullRequestIDs: toGitHubV4IDs(pullRequestIDs),
+		},
+	}
+
+	return client.Mutate(hostname, "AddCloseIssueReferences", &mutation, variables)
+}
+
+// RemoveCloseIssueReferences removes manual links between pull requests and
+// an issue. Links that come from closing keywords in a pull request body are
+// not removed. It accepts at most 10 pull request IDs per call and returns an
+// error without a request when given more.
+func RemoveCloseIssueReferences(client *Client, hostname string, issueID string, pullRequestIDs []string) error {
+	if len(pullRequestIDs) > maxCloseIssueReferences {
+		return fmt.Errorf("cannot unlink more than %d pull requests from an issue at once", maxCloseIssueReferences)
+	}
+
+	type RemoveCloseIssueReferencesInput struct {
+		IssueID        githubv4.ID   `json:"issueId"`
+		PullRequestIDs []githubv4.ID `json:"pullRequestIds"`
+	}
+
+	var mutation struct {
+		RemoveCloseIssueReferences struct {
+			Issue struct {
+				ID string
+			}
+		} `graphql:"removeCloseIssueReferences(input: $input)"`
+	}
+
+	variables := map[string]any{
+		"input": RemoveCloseIssueReferencesInput{
+			IssueID:        githubv4.ID(issueID),
+			PullRequestIDs: toGitHubV4IDs(pullRequestIDs),
+		},
+	}
+
+	return client.Mutate(hostname, "RemoveCloseIssueReferences", &mutation, variables)
+}
+
+func toGitHubV4IDs(ids []string) []githubv4.ID {
+	result := make([]githubv4.ID, len(ids))
+	for i, id := range ids {
+		result[i] = githubv4.ID(id)
+	}
+	return result
+}
+
 // DeferredUpdateIssueOptions updates an issue with mutations unsupported by the
 // standard issue update mutations. All ID fields are node IDs.
 type DeferredUpdateIssueOptions struct {

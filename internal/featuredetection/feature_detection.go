@@ -61,11 +61,19 @@ type IssueFeatures struct {
 	// GHES 3.19+. Issue types and sub-issues are GA on all supported GHES
 	// versions (3.17+) and do not need feature detection.
 	IssueRelationshipsSupported bool
+
+	// TODO CloseIssueReferencesCleanup - remove when GHES 3.22 support ends
+	// CloseIssueReferencesSupported indicates the host supports the
+	// addCloseIssueReferences and removeCloseIssueReferences mutations, which
+	// manually link pull requests to issues. Available on github.com and
+	// GHES 3.23+.
+	CloseIssueReferencesSupported bool
 }
 
 var allIssueFeatures = IssueFeatures{
-	ApiActorsSupported:          true,
-	IssueRelationshipsSupported: true,
+	ApiActorsSupported:            true,
+	IssueRelationshipsSupported:   true,
+	CloseIssueReferencesSupported: true,
 }
 
 type PullRequestFeatures struct {
@@ -234,15 +242,20 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 		ApiActorsSupported: false, // TODO ApiActorsSupported - actor-based mutations unavailable on GHES
 	}
 
-	// Detect issue relationship support (GHES 3.19+) via schema introspection.
-	// Issue types and sub-issues are GA on all supported GHES versions (3.17+)
-	// and do not need detection.
+	// Detect issue relationship support (GHES 3.19+) and close issue reference
+	// support (GHES 3.23+) via schema introspection. Issue types and sub-issues
+	// are GA on all supported GHES versions (3.17+) and do not need detection.
 	var featureDetection struct {
 		Issue struct {
 			Fields []struct {
 				Name string
 			} `graphql:"fields(includeDeprecated: true)"`
 		} `graphql:"Issue: __type(name: \"Issue\")"`
+		// Querying only the name keeps this within the limit of two uses of
+		// __Type.fields per query. __type returns null for an unknown type.
+		AddCloseIssueReferencesInput *struct {
+			Name string
+		} `graphql:"AddCloseIssueReferencesInput: __type(name: \"AddCloseIssueReferencesInput\")"`
 	}
 
 	gql := api.NewClientFromHTTP(d.client())
@@ -257,6 +270,8 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 			break
 		}
 	}
+
+	features.CloseIssueReferencesSupported = featureDetection.AddCloseIssueReferencesInput != nil
 
 	return features, nil
 }
