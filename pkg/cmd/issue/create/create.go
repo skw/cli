@@ -56,6 +56,7 @@ type CreateOptions struct {
 	Parent      string
 	BlockedBy   []string
 	Blocking    []string
+	RelatedTo   []string
 
 	BodyDir     string
 	AttachFlag  *attachments.Flag
@@ -118,6 +119,7 @@ func NewCmdCreate(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, 
 			$ gh issue create --parent 100
 			$ gh issue create --parent https://github.com/cli/go-gh/issues/42
 			$ gh issue create --blocked-by 200,201 --blocking 300
+			$ gh issue create --related-to 400,https://github.com/cli/go-gh/issues/42
 		`),
 		Args:    cmdutil.NoArgsQuoteReminder,
 		Aliases: []string{"new"},
@@ -164,6 +166,14 @@ func NewCmdCreate(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, 
 				return err
 			}
 
+			if err := cmdutil.MutuallyExclusive(
+				"`--related-to` is not supported when using `--web`",
+				len(opts.RelatedTo) > 0,
+				opts.WebMode,
+			); err != nil {
+				return err
+			}
+
 			opts.AttachEvent = attachments.BeginTelemetry(telemetry, cmd.CommandPath(), opts.AttachFlag.Count())
 			opts.Assets, err = opts.AttachFlag.UserAssets()
 			if err != nil {
@@ -192,6 +202,7 @@ func NewCmdCreate(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, 
 	cmd.Flags().StringVar(&opts.Parent, "parent", "", "Add the new issue as a sub-issue of the specified parent `number` or URL")
 	cmd.Flags().StringSliceVar(&opts.BlockedBy, "blocked-by", nil, "Mark the new issue as blocked by these issue `numbers` or URLs")
 	cmd.Flags().StringSliceVar(&opts.Blocking, "blocking", nil, "Mark the new issue as blocking these issue `numbers` or URLs")
+	cmd.Flags().StringSliceVar(&opts.RelatedTo, "related-to", nil, "Link the new issue as related to these issue `numbers` or URLs")
 	opts.AttachFlag = attachments.AddFlag(cmd)
 
 	return cmd
@@ -219,6 +230,11 @@ func createRun(opts *CreateOptions) (err error) {
 	issueFeatures, err := opts.Detector.IssueFeatures()
 	if err != nil {
 		return err
+	}
+
+	// TODO RelatesToCleanup
+	if len(opts.RelatedTo) > 0 && !issueFeatures.RelatesToSupported {
+		return errors.New("`--related-to` is not supported on GitHub Enterprise Server")
 	}
 
 	isTerminal := opts.IO.IsStdoutTTY()
@@ -291,6 +307,12 @@ func createRun(opts *CreateOptions) (err error) {
 	}
 	if !repo.HasIssuesEnabled {
 		err = fmt.Errorf("the '%s' repository has disabled issues", ghrepo.FullName(baseRepo))
+		return
+	}
+
+	// Resolved before the issue exists, so a bad reference creates nothing.
+	relatedToIDs, err := issueShared.ResolveIssueRefs(apiClient, baseRepo, "--related-to", opts.RelatedTo)
+	if err != nil {
 		return
 	}
 
@@ -479,6 +501,7 @@ func createRun(opts *CreateOptions) (err error) {
 		if err != nil {
 			return
 		}
+		updateOpts.AddRelatesToIDs = relatedToIDs
 		if err = api.DeferredUpdateIssue(apiClient, updateOpts); err != nil {
 			return
 		}

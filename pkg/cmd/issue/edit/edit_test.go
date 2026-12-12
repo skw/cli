@@ -411,6 +411,30 @@ func TestNewCmdEdit(t *testing.T) {
 			},
 		},
 		{
+			name:  "add-related-to flag",
+			input: "23 --add-related-to 400,https://github.com/OTHER/REPO/issues/5",
+			output: EditOptions{
+				IssueNumbers: []int{23},
+				AddRelatedTo: []string{"400", "https://github.com/OTHER/REPO/issues/5"},
+			},
+		},
+		{
+			name:  "remove-related-to flag",
+			input: "23 --remove-related-to 401",
+			output: EditOptions{
+				IssueNumbers:    []int{23},
+				RemoveRelatedTo: []string{"401"},
+			},
+		},
+		{
+			name:  "add-related-to flag with multiple issues",
+			input: "23 34 --add-related-to 400",
+			output: EditOptions{
+				IssueNumbers: []int{23, 34},
+				AddRelatedTo: []string{"400"},
+			},
+		},
+		{
 			name:  "attach flag",
 			input: fmt.Sprintf("23 --attach '%s'", tmpImage),
 			output: EditOptions{
@@ -531,6 +555,8 @@ func TestNewCmdEdit(t *testing.T) {
 			assert.Equal(t, tt.output.RemoveBlockedBy, gotOpts.RemoveBlockedBy)
 			assert.Equal(t, tt.output.AddBlocking, gotOpts.AddBlocking)
 			assert.Equal(t, tt.output.RemoveBlocking, gotOpts.RemoveBlocking)
+			assert.Equal(t, tt.output.AddRelatedTo, gotOpts.AddRelatedTo)
+			assert.Equal(t, tt.output.RemoveRelatedTo, gotOpts.RemoveRelatedTo)
 
 			var assetPaths []string
 			for _, a := range gotOpts.Assets {
@@ -1335,6 +1361,139 @@ func Test_editRun(t *testing.T) {
 			stdout: "https://github.com/OWNER/REPO/issue/123\n",
 		},
 		{
+			name: "edit add and remove related-to",
+			input: &EditOptions{
+				Detector:        &fd.EnabledDetectorMock{},
+				IssueNumbers:    []int{123},
+				AddRelatedTo:    []string{"400", "https://github.com/OTHER/REPO/issues/5"},
+				RemoveRelatedTo: []string{"401"},
+				FetchOptions: func(_ *api.Client, _ ghrepo.Interface, _ *prShared.Editable, _ gh.ProjectsV1Support) error {
+					return nil
+				},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueGet(t, reg)
+				mockIssueNodeID(t, reg, "OWNER", 400, "RELATED_400_ID")
+				mockIssueNodeID(t, reg, "OTHER", 5, "OTHER_5_ID")
+				mockIssueNodeID(t, reg, "OWNER", 401, "RELATED_401_ID")
+				mockRelatesToMutation(reg, "AddRelatesTo", "123", "RELATED_400_ID")
+				mockRelatesToMutation(reg, "AddRelatesTo", "123", "OTHER_5_ID")
+				mockRelatesToMutation(reg, "RemoveRelatesTo", "123", "RELATED_401_ID")
+			},
+			stdout: "https://github.com/OWNER/REPO/issue/123\n",
+		},
+		{
+			name: "batch edit related-to resolves each reference once",
+			input: &EditOptions{
+				Detector:     &fd.EnabledDetectorMock{},
+				IssueNumbers: []int{123, 456},
+				AddRelatedTo: []string{"400", "https://github.com/OWNER/REPO/issues/400"},
+				FetchOptions: func(_ *api.Client, _ ghrepo.Interface, _ *prShared.Editable, _ gh.ProjectsV1Support) error {
+					return nil
+				},
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueNumberGet(t, reg, 123)
+				mockIssueNumberGet(t, reg, 456)
+				mockIssueNodeID(t, reg, "OWNER", 400, "RELATED_400_ID")
+				mockIssueNodeID(t, reg, "OWNER", 400, "RELATED_400_ID")
+				mockRelatesToMutation(reg, "AddRelatesTo", "123", "RELATED_400_ID")
+				mockRelatesToMutation(reg, "AddRelatesTo", "456", "RELATED_400_ID")
+			},
+			stdout: heredoc.Doc(`
+				https://github.com/OWNER/REPO/issue/123
+				https://github.com/OWNER/REPO/issue/456
+			`),
+		},
+		{
+			name: "related-to on a host without support sends no request",
+			input: &EditOptions{
+				Detector:     &fd.DisabledDetectorMock{},
+				IssueNumbers: []int{123},
+				Title: prShared.EditableString{
+					Value:  "a new title",
+					Edited: true,
+				},
+				AddRelatedTo: []string{"400"},
+				FetchOptions: prShared.FetchOptions,
+			},
+			attach: []string{"shot.png"},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				reg.Exclude(t, func(*http.Request) bool { return true })
+			},
+			wantErr:    true,
+			wantErrMsg: "`--add-related-to` and `--remove-related-to` are not supported on GitHub Enterprise Server",
+		},
+		{
+			name: "the same issue in add and remove related-to fails before any write",
+			input: &EditOptions{
+				Detector:     &fd.EnabledDetectorMock{},
+				IssueNumbers: []int{123},
+				Title: prShared.EditableString{
+					Value:  "a new title",
+					Edited: true,
+				},
+				AddRelatedTo:    []string{"400"},
+				RemoveRelatedTo: []string{"https://github.com/OWNER/REPO/issues/400"},
+				FetchOptions:    prShared.FetchOptions,
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueGet(t, reg)
+				mockIssueNodeID(t, reg, "OWNER", 400, "RELATED_400_ID")
+				mockIssueNodeID(t, reg, "OWNER", 400, "RELATED_400_ID")
+				excludeWrites(t, reg)
+			},
+			wantErr:    true,
+			wantErrMsg: "the same issue cannot be in both `--add-related-to` and `--remove-related-to`",
+		},
+		{
+			name: "relating any selected issue to itself fails before any write",
+			input: &EditOptions{
+				Detector:     &fd.EnabledDetectorMock{},
+				IssueNumbers: []int{123, 456},
+				Title: prShared.EditableString{
+					Value:  "a new title",
+					Edited: true,
+				},
+				AddRelatedTo: []string{"456"},
+				FetchOptions: prShared.FetchOptions,
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueNumberGet(t, reg, 123)
+				mockIssueNumberGet(t, reg, 456)
+				mockIssueNodeID(t, reg, "OWNER", 456, "456")
+				excludeWrites(t, reg)
+			},
+			wantErr:    true,
+			wantErrMsg: "https://github.com/OWNER/REPO/issue/456 cannot be related to itself",
+		},
+		{
+			name: "a pull request reference in related-to fails before any write",
+			input: &EditOptions{
+				Detector:     &fd.EnabledDetectorMock{},
+				IssueNumbers: []int{123},
+				Title: prShared.EditableString{
+					Value:  "a new title",
+					Edited: true,
+				},
+				AddRelatedTo: []string{"https://github.com/OWNER/REPO/pull/7"},
+				FetchOptions: prShared.FetchOptions,
+			},
+			httpStubs: func(t *testing.T, reg *httpmock.Registry) {
+				mockIssueGet(t, reg)
+				reg.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.StringResponse(`
+					{ "data": { "repository": { "issue": null } },
+					  "errors": [ { "type": "NOT_FOUND", "path": ["repository", "issue"],
+					    "message": "Could not resolve to an Issue with the number of 7." } ] }`),
+				)
+				excludeWrites(t, reg)
+			},
+			wantErr:    true,
+			wantErrMsg: `resolving --add-related-to reference "https://github.com/OWNER/REPO/pull/7": GraphQL: Could not resolve to an Issue with the number of 7. (repository.issue)`,
+		},
+		{
 			name: "batch edit type",
 			input: &EditOptions{
 				Detector:     &fd.EnabledDetectorMock{},
@@ -1852,6 +2011,32 @@ func mockIssueGetWithRepository(reg *httpmock.Registry, body string, databaseID 
 				"repository": { "databaseId": %d, "viewerPermission": %s }
 			} } } }`, strconv.Quote(body), databaseID, strconv.Quote(viewerPermission))),
 	)
+}
+
+func mockIssueNodeID(t *testing.T, reg *httpmock.Registry, owner string, number int, id string) {
+	reg.Register(
+		httpmock.GraphQL(`query IssueNodeID\b`),
+		httpmock.GraphQLQuery(fmt.Sprintf(`{ "data": { "repository": { "issue": { "id": %q } } } }`, id),
+			func(_ string, vars map[string]any) {
+				assert.Equal(t, owner, vars["owner"])
+				assert.Equal(t, float64(number), vars["number"])
+			}),
+	)
+}
+
+// mockRelatesToMutation matches on the input because DeferredUpdateIssue runs
+// mutations in parallel, so stubs cannot rely on request order.
+func mockRelatesToMutation(reg *httpmock.Registry, mutation, issueID, relatedIssueID string) {
+	reg.Register(
+		httpmock.GraphQLMutationMatcher(`mutation `+mutation+`\b`, func(input map[string]any) bool {
+			return input["issueId"] == issueID && input["relatedIssueId"] == relatedIssueID
+		}),
+		httpmock.StringResponse(`{ "data": {} }`),
+	)
+}
+
+func excludeWrites(t *testing.T, reg *httpmock.Registry) {
+	reg.Exclude(t, httpmock.GraphQL(`mutation `))
 }
 
 func mockIssueNumberGet(_ *testing.T, reg *httpmock.Registry, number int) {

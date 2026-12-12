@@ -277,6 +277,24 @@ func TestNewCmdCreate(t *testing.T) {
 			},
 		},
 		{
+			name:     "related to multiple issues",
+			tty:      false,
+			cli:      `-t mytitle -b mybody --related-to 400,https://github.com/OTHER/REPO/issues/5`,
+			wantsErr: false,
+			wantsOpts: CreateOptions{
+				Title:     "mytitle",
+				Body:      "mybody",
+				RelatedTo: []string{"400", "https://github.com/OTHER/REPO/issues/5"},
+			},
+		},
+		{
+			name:        "related-to with web",
+			tty:         false,
+			cli:         `-t mytitle -b mybody --web --related-to 400`,
+			wantsErr:    true,
+			wantsErrMsg: "`--related-to` is not supported when using `--web`",
+		},
+		{
 			name:     "attach flag",
 			tty:      false,
 			cli:      fmt.Sprintf(`-t mytitle -b mybody --attach '%s'`, tmpImage),
@@ -379,6 +397,7 @@ func TestNewCmdCreate(t *testing.T) {
 			assert.Equal(t, tt.wantsOpts.Parent, opts.Parent)
 			assert.Equal(t, tt.wantsOpts.BlockedBy, opts.BlockedBy)
 			assert.Equal(t, tt.wantsOpts.Blocking, opts.Blocking)
+			assert.Equal(t, tt.wantsOpts.RelatedTo, opts.RelatedTo)
 
 			var assetPaths []string
 			for _, a := range opts.Assets {
@@ -1044,6 +1063,99 @@ func Test_createRun(t *testing.T) {
 			},
 			wantsStdout: "https://github.com/OWNER/REPO/issues/123\n",
 			wantsStderr: "\nCreating issue in OWNER/REPO\n\n",
+		},
+		{
+			name: "create with related-to",
+			opts: CreateOptions{
+				Detector:  &fd.EnabledDetectorMock{},
+				Title:     "related issue",
+				Body:      "related body",
+				RelatedTo: []string{"400", "https://github.com/OTHER/REPO/issues/400"},
+			},
+			httpStubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.GraphQL(`query IssueRepositoryInfo\b`),
+					httpmock.StringResponse(`
+						{ "data": { "repository": {
+							"id": "REPOID",
+							"hasIssuesEnabled": true
+						} } }`))
+				r.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.GraphQLQuery(`{ "data": { "repository": { "issue": { "id": "RELATED_ID_400" } } } }`,
+						func(_ string, vars map[string]any) {
+							assert.Equal(t, "OWNER", vars["owner"])
+						}))
+				r.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.GraphQLQuery(`{ "data": { "repository": { "issue": { "id": "OTHER_ID_400" } } } }`,
+						func(_ string, vars map[string]any) {
+							assert.Equal(t, "OTHER", vars["owner"])
+						}))
+				r.Register(
+					httpmock.GraphQL(`mutation IssueCreate\b`),
+					httpmock.StringResponse(`
+						{ "data": { "createIssue": { "issue": {
+							"id": "ISSUE_ID_123",
+							"URL": "https://github.com/OWNER/REPO/issues/123"
+						} } } }`))
+				r.Register(
+					httpmock.GraphQLMutationMatcher(`mutation AddRelatesTo\b`, func(input map[string]any) bool {
+						return input["issueId"] == "ISSUE_ID_123" && input["relatedIssueId"] == "RELATED_ID_400"
+					}),
+					httpmock.StringResponse(`{ "data": { "addRelatesTo": { "issue": { "id": "ISSUE_ID_123" } } } }`))
+				r.Register(
+					httpmock.GraphQLMutationMatcher(`mutation AddRelatesTo\b`, func(input map[string]any) bool {
+						return input["issueId"] == "ISSUE_ID_123" && input["relatedIssueId"] == "OTHER_ID_400"
+					}),
+					httpmock.StringResponse(`{ "data": { "addRelatesTo": { "issue": { "id": "ISSUE_ID_123" } } } }`))
+			},
+			wantsStdout: "https://github.com/OWNER/REPO/issues/123\n",
+			wantsStderr: "\nCreating issue in OWNER/REPO\n\n",
+		},
+		{
+			name: "related-to on a host without support sends no request",
+			opts: CreateOptions{
+				Detector:  &fd.DisabledDetectorMock{},
+				Title:     "related issue",
+				Body:      "related body",
+				RelatedTo: []string{"400"},
+			},
+			attach: []string{"shot.png"},
+			httpStubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Exclude(t, func(*http.Request) bool { return true })
+			},
+			wantsErr: "`--related-to` is not supported on GitHub Enterprise Server",
+		},
+		{
+			name: "a bad related-to reference fails before any upload or create",
+			opts: CreateOptions{
+				Detector:  &fd.EnabledDetectorMock{},
+				Title:     "related issue",
+				Body:      "related body",
+				RelatedTo: []string{"999"},
+			},
+			attach: []string{"shot.png"},
+			httpStubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.GraphQL(`query IssueRepositoryInfo\b`),
+					httpmock.StringResponse(`
+						{ "data": { "repository": {
+							"id": "REPOID",
+							"databaseId": 1234,
+							"hasIssuesEnabled": true,
+							"viewerPermission": "WRITE"
+						} } }`))
+				r.Register(
+					httpmock.GraphQL(`query IssueNodeID\b`),
+					httpmock.StringResponse(`
+						{ "data": { "repository": { "issue": null } },
+						  "errors": [ { "type": "NOT_FOUND", "path": ["repository", "issue"],
+						    "message": "Could not resolve to an Issue with the number of 999." } ] }`))
+				r.Exclude(t, httpmock.GraphQL(`mutation `))
+				r.Exclude(t, func(req *http.Request) bool { return strings.HasPrefix(req.URL.Host, "uploads.") })
+			},
+			wantsErr: `resolving --related-to reference "999": GraphQL: Could not resolve to an Issue with the number of 999. (repository.issue)`,
 		},
 		{
 			name: "attaching writes the body the upload produced",

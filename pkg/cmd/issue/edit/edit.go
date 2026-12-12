@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -50,6 +51,8 @@ type EditOptions struct {
 	RemoveBlockedBy []string
 	AddBlocking     []string
 	RemoveBlocking  []string
+	AddRelatedTo    []string
+	RemoveRelatedTo []string
 
 	BodyDir     string
 	AttachFlag  *attachments.Flag
@@ -121,6 +124,7 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 			$ gh issue edit 23 --remove-parent
 			$ gh issue edit 100 --add-sub-issue 123,124
 			$ gh issue edit 123 --add-blocked-by 200 --add-blocking 300,301
+			$ gh issue edit 123 --add-related-to 400,https://github.com/cli/go-gh/issues/42 --remove-related-to 401
 		`),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -271,6 +275,8 @@ func NewCmdEdit(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ru
 	cmd.Flags().StringSliceVar(&opts.RemoveBlockedBy, "remove-blocked-by", nil, "Remove 'blocked by' relationships by issue `number` or URL")
 	cmd.Flags().StringSliceVar(&opts.AddBlocking, "add-blocking", nil, "Add 'blocking' relationships by issue `number` or URL")
 	cmd.Flags().StringSliceVar(&opts.RemoveBlocking, "remove-blocking", nil, "Remove 'blocking' relationships by issue `number` or URL")
+	cmd.Flags().StringSliceVar(&opts.AddRelatedTo, "add-related-to", nil, "Add 'relates to' links by issue `number` or URL")
+	cmd.Flags().StringSliceVar(&opts.RemoveRelatedTo, "remove-related-to", nil, "Remove 'relates to' links by issue `number` or URL")
 	opts.AttachFlag = attachments.AddFlag(cmd)
 
 	return cmd
@@ -285,7 +291,12 @@ func (opts *EditOptions) hasDeferredEdits() bool {
 		opts.Parent != "" || opts.RemoveParent ||
 		len(opts.AddSubIssues) > 0 || len(opts.RemoveSubIssues) > 0 ||
 		len(opts.AddBlockedBy) > 0 || len(opts.RemoveBlockedBy) > 0 ||
-		len(opts.AddBlocking) > 0 || len(opts.RemoveBlocking) > 0
+		len(opts.AddBlocking) > 0 || len(opts.RemoveBlocking) > 0 ||
+		opts.hasRelatedToEdits()
+}
+
+func (opts *EditOptions) hasRelatedToEdits() bool {
+	return len(opts.AddRelatedTo) > 0 || len(opts.RemoveRelatedTo) > 0
 }
 
 func editRun(opts *EditOptions) error {
@@ -316,6 +327,11 @@ func editRun(opts *EditOptions) error {
 	issueFeatures, err := opts.Detector.IssueFeatures()
 	if err != nil {
 		return err
+	}
+
+	// TODO RelatesToCleanup
+	if opts.hasRelatedToEdits() && !issueFeatures.RelatesToSupported {
+		return errors.New("`--add-related-to` and `--remove-related-to` are not supported on GitHub Enterprise Server")
 	}
 
 	lookupFields := []string{"id", "number", "title", "body", "url"}
@@ -360,6 +376,13 @@ func editRun(opts *EditOptions) error {
 		return err
 	}
 
+	apiClient := api.NewClientFromHTTP(httpClient)
+
+	relatedTo, err := resolveRelatedTo(apiClient, baseRepo, issues, opts)
+	if err != nil {
+		return err
+	}
+
 	// NewCmdEdit rejects --attach for more than one issue, so issues[0] is the
 	// only issue. This is the earliest its repository id and permission exist,
 	// so a run that cannot upload stops before any write.
@@ -372,8 +395,6 @@ func editRun(opts *EditOptions) error {
 	}
 
 	// Fetch editable shared fields once for all issues.
-	apiClient := api.NewClientFromHTTP(httpClient)
-
 	// Wire up search function for assignees when ApiActorsSupported is available.
 	// Interactive mode only supports a single issue, so we use its ID for the search query.
 	if issueFeatures.ApiActorsSupported && opts.Interactive && len(issues) == 1 {
@@ -493,6 +514,8 @@ func editRun(opts *EditOptions) error {
 				failedIssueChan <- fmt.Sprintf("failed to update %s: %s", issue.URL, err)
 				return
 			}
+			mutations.AddRelatesToIDs = relatedTo.add
+			mutations.RemoveRelatesToIDs = relatedTo.remove
 			if err := api.DeferredUpdateIssue(apiClient, mutations); err != nil {
 				failedIssueChan <- fmt.Sprintf("failed to update %s:\n%s", issue.URL, err)
 				return
@@ -544,6 +567,41 @@ func editRun(opts *EditOptions) error {
 	}
 
 	return uploadErr
+}
+
+type relatedToIDs struct {
+	add    []string
+	remove []string
+}
+
+// resolveRelatedTo resolves --add-related-to and --remove-related-to once for
+// every selected issue. DeferredUpdateIssue runs mutations in parallel, so an
+// issue in both lists would end in a state that depends on timing.
+func resolveRelatedTo(client *api.Client, baseRepo ghrepo.Interface, issues []*api.Issue, opts *EditOptions) (relatedToIDs, error) {
+	if !opts.hasRelatedToEdits() {
+		return relatedToIDs{}, nil
+	}
+
+	add, err := issueShared.ResolveIssueRefs(client, baseRepo, "--add-related-to", opts.AddRelatedTo)
+	if err != nil {
+		return relatedToIDs{}, err
+	}
+	remove, err := issueShared.ResolveIssueRefs(client, baseRepo, "--remove-related-to", opts.RemoveRelatedTo)
+	if err != nil {
+		return relatedToIDs{}, err
+	}
+
+	if slices.ContainsFunc(add, func(id string) bool { return slices.Contains(remove, id) }) {
+		return relatedToIDs{}, errors.New("the same issue cannot be in both `--add-related-to` and `--remove-related-to`")
+	}
+
+	for _, issue := range issues {
+		if slices.Contains(add, issue.ID) || slices.Contains(remove, issue.ID) {
+			return relatedToIDs{}, fmt.Errorf("%s cannot be related to itself", issue.URL)
+		}
+	}
+
+	return relatedToIDs{add: add, remove: remove}, nil
 }
 
 // lookupIssueTypeID resolves the chosen issue type to its node ID using the

@@ -228,6 +228,27 @@ func ResolveIssueRef(client *api.Client, baseRepo ghrepo.Interface, ref string) 
 	return api.IssueNodeID(client, targetRepo, number)
 }
 
+// ResolveIssueRefs resolves issue references (numbers or URLs) to node IDs
+// with ResolveIssueRef. References that resolve to the same issue, such as a
+// number and a URL for it, return one ID. Errors name flagName and the
+// failing reference.
+func ResolveIssueRefs(client *api.Client, baseRepo ghrepo.Interface, flagName string, refs []string) ([]string, error) {
+	var ids []string
+	seen := map[string]bool{}
+	for _, ref := range refs {
+		id, err := ResolveIssueRef(client, baseRepo, ref)
+		if err != nil {
+			return nil, fmt.Errorf("resolving %s reference %q: %w", flagName, ref, err)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
 // ResolveIssueTypeName resolves an issue type name to its node ID by
 // fetching the repository's available types.
 func ResolveIssueTypeName(client *api.Client, repo ghrepo.Interface, typeName string) (string, error) {
