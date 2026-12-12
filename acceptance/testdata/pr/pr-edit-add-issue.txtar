@@ -1,0 +1,41 @@
+# requires-user-capability: false
+
+# Use gh as a credential helper
+exec gh auth setup-git
+
+# Create a repository with a file so it has a default branch
+fixture-repo shared REPO
+env BRANCH_NAME=${SCRIPT_NAME}-${RANDOM_STRING}
+env PR_TITLE=${SCRIPT_NAME}-${RANDOM_STRING}
+env ISSUE_TITLE=${SCRIPT_NAME}-${RANDOM_STRING}
+
+# Create an issue to link
+exec gh issue create --repo $ORG/$REPO --title $ISSUE_TITLE --body 'Issue Body'
+stdout2env ISSUE_URL
+
+# Clone the repo
+exec gh repo clone $ORG/$REPO
+
+# Prepare a branch to PR
+cd $REPO
+exec git checkout -b $BRANCH_NAME
+exec git commit --allow-empty -m ${SCRIPT_NAME}-${RANDOM_STRING}
+exec git push -u origin $BRANCH_NAME
+
+# Create the PR without a closing keyword
+exec gh pr create --title $PR_TITLE --body 'Feature Body'
+stdout2env PR_URL
+
+# Link the issue
+exec gh pr edit $PR_URL --add-issue $ISSUE_URL
+
+# Check the issue is linked
+exec gh pr view $PR_URL --json closingIssuesReferences --jq '.closingIssuesReferences[].url'
+stdout $ISSUE_URL
+
+# Unlink the issue
+exec gh pr edit $PR_URL --remove-issue $ISSUE_URL
+
+# Check the issue is no longer linked
+exec gh pr view $PR_URL --json closingIssuesReferences --jq '.closingIssuesReferences[].url'
+! stdout $ISSUE_URL
